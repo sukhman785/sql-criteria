@@ -1,0 +1,29 @@
+{
+  "scenario": "hr-reports-basics",
+  "name": "HR Reports I — Filters & Joins",
+  "templateRepo": "coding-eval-test/scenario-hr-reports-basics",
+  "projectPath": "db/queries",
+  "docsAllowList": [],
+  "categories": [
+    {
+      "category": "S1",
+      "points": 25,
+      "label": "S1 — New hires of 2025"
+    },
+    {
+      "category": "S2",
+      "points": 25,
+      "label": "S2 — Employee roster"
+    },
+    {
+      "category": "B1",
+      "points": 20,
+      "label": "B1 — Headcount at Q1 close is nearly empty"
+    },
+    {
+      "category": "Regression",
+      "points": 30,
+      "label": "Regression — existing reports"
+    }
+  ]
+}

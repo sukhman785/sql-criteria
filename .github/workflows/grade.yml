@@ -1,0 +1,197 @@
+name: Grade
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  grade:
+    name: Score submission
+    runs-on: ubuntu-latest
+    # Sized so that every category can hit its 120-second limit and the scorecard
+    # is still written.
+    timeout-minutes: 20
+    env:
+      TZ: UTC
+      DB_HOST: 127.0.0.1
+      DB_PORT: "3306"
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          # Not a secret: a disposable practice database holding fictional data.
+          MYSQL_ROOT_PASSWORD: practice-only
+          TZ: UTC
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ppractice-only --silent"
+          --health-interval=3s
+          --health-timeout=5s
+          --health-retries=40
+
+    steps:
+      - name: Check out the submission
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Compile once
+        run: python -m compileall -q tests tools
+
+      # A database that is down is not a score. If MySQL is not answering, this
+      # job fails here, loudly, and no scorecard is written.
+      - name: Database must be answering before scoring
+        run: python tools/db_ready.py --wait 60
+
+      # A work item scores its points only when the whole category passes.
+      # The scoring step exits 0 for any score, partial or full: a partial score is
+      # work in progress, not a broken build. It fails only when the manifest yields
+      # no work items.
+      #
+      # Work items, their points, and their labels all come from scenario.json —
+      # editing that one file is how a scenario changes what it grades.
+      #
+      # Exit code alone is not enough. `pytest -m X` exits 5 when NOTHING matches X
+      # (and still writes a report with tests="0"), so a mistyped or missing category
+      # must land in no-tests via the count — never in fail via the exit code. And a
+      # category with any skipped test scores 0: executed = tests - skipped is what
+      # tells "all passed" from "some dodged".
+      - name: Score every work item
+        id: score
+        shell: bash
+        run: |
+          total=0
+          max=0
+          json_items=""
+
+          {
+            echo "## Scorecard"
+            echo ""
+            echo "| Work item | Result | Points |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS=$'\t' read -r category worth label; do
+            max=$((max + worth))
+
+            # stdin is redirected: a tool reading stdin would otherwise eat the rest
+            # of the manifest off this loop and only the first item would score.
+            #
+            # `timeout 120`: a query can run away (a join with no condition over a
+            # large fixture, say). Without a limit one category would use up the
+            # whole job and no scorecard would be written. A timed-out category
+            # exits 124 without writing a report, so it scores fail (0 points) with
+            # its own warning.
+            rm -rf reports
+            echo "::group::${category} — ${label}"
+            if timeout 120 python -m pytest -m "${category}" --junitxml="reports/${category}.xml" < /dev/null; then
+              suite_passed=1
+              pytest_exit=0
+            else
+              pytest_exit=$?
+              suite_passed=0
+            fi
+            echo "::endgroup::"
+
+            report="reports/${category}.xml"
+            tests=""
+            skipped=""
+            if [ -e "$report" ]; then
+              tests=$(sed -n 's/.*<testsuite [^>]*tests="\([0-9]*\)".*/\1/p' "$report" | head -1)
+              skipped=$(sed -n 's/.*<testsuite [^>]*skipped="\([0-9]*\)".*/\1/p' "$report" | head -1)
+            elif [ "$pytest_exit" -ne 124 ]; then
+              echo "::error::${report} was not written — pytest did not run, timed out, or --junitxml is broken."
+            fi
+            executed=$(( ${tests:-0} - ${skipped:-0} ))
+
+            if [ "$pytest_exit" -eq 124 ]; then
+              earned=0
+              result="fail"
+              icon="FAIL"
+              echo "::warning::${category} ran past the 2-minute limit and was stopped. Scoring 0 — a timed-out category is a fail."
+            elif [ "$executed" -le 0 ]; then
+              earned=0
+              result="no-tests"
+              icon="NO TESTS"
+              echo "::warning::No tests ran for marker ${category}. Scoring 0 — check scenario.json against the pytest markers."
+            elif [ "${skipped:-0}" -gt 0 ]; then
+              earned=0
+              result="skipped"
+              icon="SKIPPED"
+              echo "::warning::${skipped} test(s) skipped in ${category}. A category with skipped tests scores 0."
+            elif [ "$suite_passed" -eq 1 ]; then
+              earned="$worth"
+              result="pass"
+              icon="PASS"
+            else
+              earned=0
+              result="fail"
+              icon="FAIL"
+            fi
+
+            total=$((total + earned))
+            echo "| ${label} | ${icon} | ${earned} / ${worth} |" >> "$GITHUB_STEP_SUMMARY"
+
+            if [ -n "$json_items" ]; then
+              json_items="${json_items},"
+            fi
+            json_items="${json_items}{\"category\":\"${category}\",\"label\":\"${label}\",\"result\":\"${result}\",\"tests\":${executed},\"earned\":${earned},\"possible\":${worth}}"
+          done < <(jq -r '.categories[] | [.category, .points, .label] | @tsv' scenario.json)
+
+          # jq runs in a process substitution, so its failure is invisible to the
+          # shell. No work items means the manifest could not be read — that is
+          # not a score.
+          if [ "$max" -le 0 ]; then
+            echo "::error::scenario.json yielded no work items - nothing was scored."
+            exit 1
+          fi
+
+          {
+            echo "| **Total** | | **${total} / ${max}** |"
+            echo ""
+            echo "Run \`./scripts/check.sh\` (or \`./scripts/check.ps1\`) locally for the same per-item split."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          cat > score.json <<JSON
+          {
+            "repository": "${GITHUB_REPOSITORY}",
+            "sha": "${GITHUB_SHA}",
+            "runId": "${GITHUB_RUN_ID}",
+            "total": ${total},
+            "possible": ${max},
+            "items": [${json_items}]
+          }
+          JSON
+
+          echo "total=${total}" >> "$GITHUB_OUTPUT"
+          echo "possible=${max}" >> "$GITHUB_OUTPUT"
+          echo "Scored ${total}/${max}."
+
+      # If MySQL died part-way through, the numbers above are an outage, not a
+      # result. Fail before the artifact is uploaded rather than publish them.
+      - name: Database must still be answering after scoring
+        run: |
+          if ! python tools/db_ready.py; then
+            echo "::error::MySQL stopped answering during scoring. The scorecard above is not a result — re-run this workflow."
+            exit 1
+          fi
+
+      - name: Upload score.json
+        uses: actions/upload-artifact@v7
+        with:
+          name: score
+          path: score.json
+          if-no-files-found: error

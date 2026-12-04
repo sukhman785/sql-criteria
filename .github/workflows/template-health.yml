@@ -1,0 +1,260 @@
+name: Template health
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-shipping-state:
+    name: Verify the template ships in the intended state
+    # Template copies inherit this workflow. Only run it in the source repository.
+    if: github.repository == 'coding-eval-test/scenario-hr-reports-basics'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: UTC
+      DB_HOST: 127.0.0.1
+      DB_PORT: "3306"
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: practice-only
+          TZ: UTC
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -ppractice-only --silent"
+          --health-interval=3s
+          --health-timeout=5s
+          --health-retries=40
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # scenario.json is the single source of truth for the work items and their
+      # points. check.sh parses it with sed, which is only safe while the file
+      # stays in jq's canonical one-key-per-line shape — so assert that first.
+      - name: scenario.json must be canonically formatted
+        shell: bash
+        run: |
+          if ! diff <(jq --indent 2 . scenario.json) scenario.json; then
+            echo "::error::scenario.json is not canonically formatted. Run: jq --indent 2 . scenario.json | sponge scenario.json"
+            exit 1
+          fi
+          echo "scenario.json is canonical."
+
+      - name: scenario.json must name this repository
+        shell: bash
+        run: |
+          declared=$(jq -r '.templateRepo' scenario.json)
+          if [ "$declared" != "${GITHUB_REPOSITORY}" ]; then
+            echo "::error::scenario.json templateRepo is '${declared}' but this repo is '${GITHUB_REPOSITORY}'."
+            echo "::error::The job guard above is keyed off the same slug — fix both together."
+            exit 1
+          fi
+          echo "templateRepo matches ${GITHUB_REPOSITORY}."
+
+      - name: README grading table must match scenario.json
+        shell: bash
+        run: |
+          {
+            echo "| Work item | Points |"
+            echo "| --- | --- |"
+            jq -r '.categories[] | "| \(.label) | \(.points) |"' scenario.json
+          } > /tmp/expected-table.md
+
+          sed -n '/<!-- grading-table:start -->/,/<!-- grading-table:end -->/p' README.md \
+            | sed '1d;$d' > /tmp/actual-table.md
+
+          if ! diff /tmp/expected-table.md /tmp/actual-table.md; then
+            echo "::error::The README grading table does not match scenario.json. Left is expected."
+            exit 1
+          fi
+          echo "README grading table matches scenario.json."
+
+      # The compose file, both workflows and both check scripts each name the
+      # database image. They must all name the same one.
+      - name: One MySQL image everywhere
+        shell: bash
+        run: |
+          images=$(grep -ohE 'mysql:[0-9][0-9.]*' \
+                     .devcontainer/docker-compose.yml .github/workflows/*.yml scripts/check.sh scripts/check.ps1 \
+                   | sort -u)
+          if [ "$(printf '%s\n' "$images" | wc -l)" -ne 1 ]; then
+            echo "::error::More than one MySQL image is named across the kit:"
+            printf '%s\n' "$images"
+            exit 1
+          fi
+          echo "Every kit file names ${images}."
+
+      # The HR Reports series shares one kit and one database. scenario-hr-reports-basics
+      # is the source of truth; in that repo this step compares the kit with itself.
+      - name: Kit files must match the rest of the series
+        shell: bash
+        run: |
+          git clone --quiet --depth 1 https://github.com/coding-eval-test/scenario-hr-reports-basics /tmp/series-source
+          problems=0
+          for file in \
+              .github/workflows/grade.yml scripts/check.sh scripts/check.ps1 .gitattributes \
+              tests/conftest.py tests/helpers.py tools/run_report.py tools/db_ready.py \
+              .devcontainer/docker-compose.yml .devcontainer/init-reader.sql \
+              requirements.txt db/schema.sql db/seed.sql; do
+            if ! diff -q "/tmp/series-source/${file}" "${file}" > /dev/null; then
+              echo "::error::${file} differs from scenario-hr-reports-basics. Kit files change in every scenario of the series together."
+              problems=1
+            fi
+          done
+          exit $problems
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build must succeed
+        run: python -m compileall -q tests tools
+
+      - name: Database must be answering
+        run: python tools/db_ready.py --wait 60
+
+      # The tests never read the seed, so nothing else would notice it breaking.
+      # Load schema + seed + the reader account exactly as the container's
+      # first-start init does, and require rows in every table.
+      - name: Schema and seed must load, with rows in every table
+        shell: bash
+        run: |
+          db() { MYSQL_PWD=practice-only mysql -h 127.0.0.1 -uroot "$@"; }
+          db -e "DROP DATABASE IF EXISTS hr; CREATE DATABASE hr"
+          db hr < db/schema.sql
+          db hr < db/seed.sql
+          db -e "DROP USER IF EXISTS 'hr_reader'@'%'"
+          db < .devcontainer/init-reader.sql
+          problems=0
+          tables=0
+          for table in $(db -N hr -e "SHOW TABLES"); do
+            tables=$((tables + 1))
+            rows=$(db -N hr -e "SELECT COUNT(*) FROM ${table}")
+            echo "${table}: ${rows} rows"
+            if [ "$rows" -eq 0 ]; then
+              echo "::error::Seed leaves ${table} empty."
+              problems=1
+            fi
+          done
+          if [ "$tables" -eq 0 ]; then
+            echo "::error::No tables found in hr - the schema did not load."
+            exit 1
+          fi
+          [ "$problems" -eq 0 ] || exit 1
+          # Every shipped report must at least run against the seed as the reader.
+          for report in db/queries/*.sql; do
+            name=$(basename "$report" .sql)
+            if ! python tools/run_report.py "$name" > /dev/null; then
+              echo "::error::${report} does not run against the seed data."
+              problems=1
+            fi
+          done
+          exit $problems
+
+      # Regression is the one category with inverted semantics — it must pass —
+      # so it stays named explicitly rather than coming from the manifest loop.
+      # Its counts are checked too: an unmatched marker exits 5 with zero tests,
+      # and "green because nothing ran" must fail here, not ship. A skipped test
+      # in the template is equally a shipping bug.
+      - name: Regression suite must be green, with real tests and no skips
+        shell: bash
+        run: |
+          rm -rf reports
+          if ! python -m pytest -m Regression --junitxml=reports/Regression.xml; then
+            echo "::error::The Regression suite failed or did not run."
+            exit 1
+          fi
+          tests=$(sed -n 's/.*<testsuite [^>]*tests="\([0-9]*\)".*/\1/p' reports/Regression.xml | head -1)
+          skipped=$(sed -n 's/.*<testsuite [^>]*skipped="\([0-9]*\)".*/\1/p' reports/Regression.xml | head -1)
+          executed=$(( ${tests:-0} - ${skipped:-0} ))
+          if [ "$executed" -le 0 ]; then
+            echo "::error::No tests ran for the Regression marker — the green check checked nothing."
+            exit 1
+          fi
+          if [ "${skipped:-0}" -gt 0 ]; then
+            echo "::error::${skipped} Regression test(s) are skipped — the template must not ship skips."
+            exit 1
+          fi
+          echo "Regression green with ${executed} tests."
+
+      - name: Every work item must ship red, with real tests and no skips
+        shell: bash
+        run: |
+          problems=0
+          checked=0
+          while read -r category; do
+            checked=$((checked + 1))
+            rm -rf reports
+            passed=0
+            python -m pytest -m "${category}" --junitxml="reports/${category}.xml" \
+              < /dev/null > /dev/null 2>&1 && passed=1
+
+            tests=$(sed -n 's/.*<testsuite [^>]*tests="\([0-9]*\)".*/\1/p' "reports/${category}.xml" 2>/dev/null | head -1)
+            skipped=$(sed -n 's/.*<testsuite [^>]*skipped="\([0-9]*\)".*/\1/p' "reports/${category}.xml" 2>/dev/null | head -1)
+            executed=$(( ${tests:-0} - ${skipped:-0} ))
+
+            # An empty category is a scenario bug: the grader would report NO TESTS
+            # and the work item would be unscoreable. Fail loudly here, in the one
+            # repo where it can still be fixed before trainees copy it.
+            if [ "$executed" -le 0 ]; then
+              echo "::error::No tests ran for marker ${category}. scenario.json and the pytest markers disagree."
+              problems=1
+            elif [ "${skipped:-0}" -gt 0 ]; then
+              echo "::error::Category ${category} ships with skipped tests."
+              problems=1
+            elif [ "$passed" -eq 1 ]; then
+              echo "::error::Category ${category} PASSES in the template. It must ship failing."
+              problems=1
+            else
+              echo "Category ${category} fails as intended (${executed} tests)."
+            fi
+          done < <(jq -r '.categories[] | select(.category != "Regression") | .category' scenario.json)
+          if [ "$checked" -eq 0 ]; then
+            echo "::error::scenario.json yielded no work items - the red check checked nothing."
+            exit 1
+          fi
+          exit $problems
+
+      # The red check above would also be satisfied by a database outage. Rule
+      # that out.
+      - name: Database must still be answering
+        run: python tools/db_ready.py
+
+  devcontainer-build:
+    name: Devcontainer must build
+    # Template copies inherit this workflow. Only run it in the source repository.
+    if: github.repository == 'coding-eval-test/scenario-hr-reports-basics'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: UTC
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # A broken devcontainer fails silently in Codespaces, which falls back to a
+      # recovery container instead of surfacing the error. Build and start it
+      # here — both services — and prove the workspace can reach the database.
+      - name: Devcontainer must build and reach its database
+        uses: devcontainers/ci@v0.3
+        with:
+          push: never
+          runCmd: |
+            set -e
+            python tools/db_ready.py --wait 120
+            python tools/run_report.py "$(basename "$(ls db/queries/*.sql | head -1)" .sql)"
+            python -m pytest -m Regression -q
